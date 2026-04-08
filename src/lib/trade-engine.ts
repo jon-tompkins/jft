@@ -3,15 +3,17 @@
  * A trade is like a merge in JFL: the agent crafts it, validates it,
  * and then this engine executes (or rejects) it.
  *
- * Supports: paper trading, live trading (via ccxt), position management.
+ * The engine is exchange-agnostic — it takes an ExchangeConnector
+ * that can be paper (simulated) or live (Hyperliquid, etc.).
  * All trades are journaled automatically.
  */
 
 import { appendFileSync, readFileSync, existsSync, mkdirSync, writeFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { MapEventBus } from './map-event-bus.js';
-import { Strategy, RiskParameters, DEFAULT_RISK } from '../types/strategy.js';
+import { RiskParameters, DEFAULT_RISK } from '../types/strategy.js';
 import { TradeJournalEntry } from '../types/journal.js';
+import { ExchangeConnector, OrderResult } from './exchange/types.js';
 
 export interface Position {
   id: string;
@@ -28,6 +30,7 @@ export interface Position {
   unrealized_pnl: number;
   unrealized_pnl_pct: number;
   status: 'open' | 'closing';
+  exchange_order_id?: string;  // Links to exchange order
 }
 
 export interface TradeRecord {
@@ -49,23 +52,23 @@ export interface TradeRecord {
   exit_reason: string;        // 'take-profit', 'stop-loss', 'manual', 'signal', 'risk-limit'
   thesis_correct?: boolean;
   notes?: string;
+  exchange_order_id?: string;
+  slippage_bps?: number;      // Actual slippage from intended price
 }
-
-export type TradingMode = 'paper' | 'live' | 'backtest';
 
 export class TradeEngine {
   private positions = new Map<string, Position>();
   private tradesPath: string;
   private positionsPath: string;
   private risk: RiskParameters;
-  private mode: TradingMode;
   private portfolioValue: number;
+  private connector: ExchangeConnector;
 
   constructor(
     private projectRoot: string,
     private eventBus: MapEventBus,
+    connector: ExchangeConnector,
     options: {
-      mode?: TradingMode;
       risk?: Partial<RiskParameters>;
       portfolioValue?: number;
     } = {}
@@ -76,15 +79,25 @@ export class TradeEngine {
     this.tradesPath = join(jftDir, 'trades.jsonl');
     this.positionsPath = join(jftDir, 'positions.json');
     this.risk = { ...DEFAULT_RISK, ...options.risk };
-    this.mode = options.mode ?? 'paper';
     this.portfolioValue = options.portfolioValue ?? 100000;
+    this.connector = connector;
 
     this.loadPositions();
     this.setupEventListeners();
   }
 
-  /** Open a new position */
-  openPosition(params: {
+  /** Get the current trading mode from the connector */
+  getMode(): string {
+    return this.connector.isLive() ? 'live' : 'paper';
+  }
+
+  /** Get the exchange name */
+  getExchangeName(): string {
+    return this.connector.getName();
+  }
+
+  /** Open a new position — risk checks first, then routes to exchange connector */
+  async openPosition(params: {
     strategy_id: string;
     asset: string;
     side: 'long' | 'short';
@@ -94,17 +107,40 @@ export class TradeEngine {
     stop_loss?: number;
     take_profit?: number[];
     thesis?: string;
-  }): Position | { error: string } {
+  }): Promise<Position | { error: string }> {
     // Risk checks
     const riskCheck = this.checkRiskLimits(params);
     if (riskCheck) return { error: riskCheck };
+
+    // Route to exchange connector for execution
+    const orderResult = await this.connector.placeOrder({
+      asset: params.asset,
+      side: params.side,
+      size: params.size,
+      price: params.entry_price,
+      orderType: 'market',
+      strategyId: params.strategy_id,
+    });
+
+    if (!orderResult.success) {
+      this.eventBus.emit({
+        type: 'trade:order-failed',
+        source: 'trade-engine',
+        data: { params, error: orderResult.error, exchange: this.connector.getName() },
+      });
+      return { error: `Exchange order failed: ${orderResult.error}` };
+    }
+
+    // Use actual fill price from exchange (or intended price for paper)
+    const fillPrice = orderResult.fillPrice ?? params.entry_price;
+    const filledSize = orderResult.filledSize ?? params.size;
 
     const id = `pos_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const leverage = params.leverage ?? 1;
     const stopLoss = params.stop_loss ?? (
       params.side === 'long'
-        ? params.entry_price * (1 - this.risk.stop_loss_pct / 100)
-        : params.entry_price * (1 + this.risk.stop_loss_pct / 100)
+        ? fillPrice * (1 - this.risk.stop_loss_pct / 100)
+        : fillPrice * (1 + this.risk.stop_loss_pct / 100)
     );
 
     const position: Position = {
@@ -112,9 +148,9 @@ export class TradeEngine {
       strategy_id: params.strategy_id,
       asset: params.asset,
       side: params.side,
-      entry_price: params.entry_price,
-      current_price: params.entry_price,
-      size: params.size,
+      entry_price: fillPrice,
+      current_price: fillPrice,
+      size: filledSize,
       leverage,
       stop_loss: stopLoss,
       take_profit: params.take_profit ?? [],
@@ -122,10 +158,16 @@ export class TradeEngine {
       unrealized_pnl: 0,
       unrealized_pnl_pct: 0,
       status: 'open',
+      exchange_order_id: orderResult.orderId,
     };
 
     this.positions.set(id, position);
     this.savePositions();
+
+    // Calculate slippage
+    const slippageBps = params.entry_price > 0
+      ? Math.round(Math.abs(fillPrice - params.entry_price) / params.entry_price * 10000)
+      : 0;
 
     // Journal the entry
     this.writeJournal({
@@ -134,14 +176,17 @@ export class TradeEngine {
       trade_id: id,
       asset: params.asset,
       side: params.side,
-      title: `Opened ${params.side} ${params.asset}`,
-      summary: `${params.side.toUpperCase()} ${params.size} ${params.asset} @ ${params.entry_price}`,
-      entry_price: params.entry_price,
-      size: params.size,
+      title: `Opened ${params.side} ${params.asset} [${this.connector.getName()}]`,
+      summary: `${params.side.toUpperCase()} ${filledSize} ${params.asset} @ ${fillPrice}` +
+        (slippageBps > 0 ? ` (${slippageBps}bps slippage)` : '') +
+        (orderResult.fees ? ` | fees: $${orderResult.fees.toFixed(4)}` : ''),
+      entry_price: fillPrice,
+      size: filledSize,
       leverage,
       stop_loss: stopLoss,
       take_profit: params.take_profit,
       thesis: params.thesis,
+      fees: orderResult.fees,
       signals_used: [],
       learned: [],
     });
@@ -150,38 +195,73 @@ export class TradeEngine {
     this.eventBus.emit({
       type: 'trade:opened',
       source: 'trade-engine',
-      data: { position_id: id, ...params, mode: this.mode },
+      data: {
+        position_id: id,
+        ...params,
+        fill_price: fillPrice,
+        fees: orderResult.fees,
+        exchange: this.connector.getName(),
+        live: this.connector.isLive(),
+      },
     });
 
     return position;
   }
 
-  /** Close a position */
-  closePosition(
+  /** Close a position — routes closing order through exchange connector */
+  async closePosition(
     positionId: string,
     exitPrice: number,
     reason: string,
-    notes?: string
-  ): TradeRecord | { error: string } {
+    options?: { notes?: string; fees?: number }
+  ): Promise<TradeRecord | { error: string }> {
     const position = this.positions.get(positionId);
     if (!position) return { error: `Position ${positionId} not found` };
 
+    // Route closing order to exchange
+    let actualExitPrice = exitPrice;
+    let actualFees = options?.fees ?? 0;
+    let exchangeOrderId: string | undefined;
+
+    if (this.connector.isLive()) {
+      const closeResult = await this.connector.placeOrder({
+        asset: position.asset,
+        side: position.side === 'long' ? 'short' : 'long', // Opposite side to close
+        size: position.size,
+        price: exitPrice,
+        orderType: 'market',
+        reduceOnly: true,
+      });
+
+      if (!closeResult.success) {
+        return { error: `Exchange close failed: ${closeResult.error}` };
+      }
+
+      actualExitPrice = closeResult.fillPrice ?? exitPrice;
+      actualFees = closeResult.fees ?? 0;
+      exchangeOrderId = closeResult.orderId;
+    }
+
     const pnl = position.side === 'long'
-      ? (exitPrice - position.entry_price) * position.size * position.leverage
-      : (position.entry_price - exitPrice) * position.size * position.leverage;
+      ? (actualExitPrice - position.entry_price) * position.size * position.leverage
+      : (position.entry_price - actualExitPrice) * position.size * position.leverage;
 
     const pnlPct = position.side === 'long'
-      ? ((exitPrice - position.entry_price) / position.entry_price) * 100 * position.leverage
-      : ((position.entry_price - exitPrice) / position.entry_price) * 100 * position.leverage;
+      ? ((actualExitPrice - position.entry_price) / position.entry_price) * 100 * position.leverage
+      : ((position.entry_price - actualExitPrice) / position.entry_price) * 100 * position.leverage;
 
     const riskPerUnit = Math.abs(position.entry_price - position.stop_loss);
     const rewardPerUnit = position.side === 'long'
-      ? exitPrice - position.entry_price
-      : position.entry_price - exitPrice;
+      ? actualExitPrice - position.entry_price
+      : position.entry_price - actualExitPrice;
     const rMultiple = riskPerUnit > 0 ? rewardPerUnit / riskPerUnit : 0;
 
     const closedAt = new Date().toISOString();
     const durationHours = (new Date(closedAt).getTime() - new Date(position.opened_at).getTime()) / (1000 * 60 * 60);
+
+    const slippageBps = exitPrice > 0
+      ? Math.round(Math.abs(actualExitPrice - exitPrice) / exitPrice * 10000)
+      : 0;
 
     const trade: TradeRecord = {
       id: position.id,
@@ -189,18 +269,20 @@ export class TradeEngine {
       asset: position.asset,
       side: position.side,
       entry_price: position.entry_price,
-      exit_price: exitPrice,
+      exit_price: actualExitPrice,
       size: position.size,
       leverage: position.leverage,
-      pnl,
+      pnl: pnl - actualFees, // Net of fees
       pnl_pct: pnlPct,
       r_multiple: rMultiple,
-      fees: 0, // TODO: Calculate from exchange
+      fees: actualFees,
       opened_at: position.opened_at,
       closed_at: closedAt,
       duration_hours: durationHours,
       exit_reason: reason,
-      notes,
+      notes: options?.notes,
+      exchange_order_id: exchangeOrderId,
+      slippage_bps: slippageBps,
     };
 
     // Persist trade
@@ -213,7 +295,7 @@ export class TradeEngine {
     this.savePositions();
 
     // Update portfolio
-    this.portfolioValue += pnl;
+    this.portfolioValue += trade.pnl;
 
     // Journal the exit
     this.writeJournal({
@@ -223,13 +305,16 @@ export class TradeEngine {
       asset: position.asset,
       side: position.side,
       title: `Closed ${position.side} ${position.asset}: ${pnl >= 0 ? '+' : ''}${pnlPct.toFixed(2)}%`,
-      summary: `Exit @ ${exitPrice} | P&L: $${pnl.toFixed(2)} (${pnlPct.toFixed(2)}%) | R: ${rMultiple.toFixed(1)} | ${reason}`,
+      summary: `Exit @ ${actualExitPrice} | P&L: $${trade.pnl.toFixed(2)} (${pnlPct.toFixed(2)}%) | R: ${rMultiple.toFixed(1)} | ${reason}` +
+        (actualFees > 0 ? ` | fees: $${actualFees.toFixed(4)}` : '') +
+        (slippageBps > 0 ? ` | slip: ${slippageBps}bps` : ''),
       entry_price: position.entry_price,
-      exit_price: exitPrice,
-      pnl,
+      exit_price: actualExitPrice,
+      pnl: trade.pnl,
       pnl_pct: pnlPct,
       r_multiple: rMultiple,
       duration_hours: durationHours,
+      fees: actualFees,
       signals_used: [],
       learned: [],
     });
@@ -238,11 +323,15 @@ export class TradeEngine {
     this.eventBus.emit({
       type: 'trade:closed',
       source: 'trade-engine',
-      data: { trade, mode: this.mode },
+      data: {
+        trade,
+        exchange: this.connector.getName(),
+        live: this.connector.isLive(),
+      },
     });
 
     // Check for cooldown after loss
-    if (pnl < 0 && this.risk.cooldown_after_loss_hours > 0) {
+    if (trade.pnl < 0 && this.risk.cooldown_after_loss_hours > 0) {
       this.eventBus.emit({
         type: 'risk:cooldown',
         source: 'trade-engine',
@@ -257,10 +346,26 @@ export class TradeEngine {
     return trade;
   }
 
+  /** Update a position's entry price after actual fill (for live trading drift) */
+  updateEntryPrice(positionId: string, actualPrice: number, fees?: number): void {
+    const position = this.positions.get(positionId);
+    if (!position) return;
+
+    position.entry_price = actualPrice;
+    // Recalculate stop loss relative to actual fill
+    if (position.side === 'long') {
+      position.stop_loss = actualPrice * (1 - this.risk.stop_loss_pct / 100);
+    } else {
+      position.stop_loss = actualPrice * (1 + this.risk.stop_loss_pct / 100);
+    }
+
+    this.savePositions();
+  }
+
   /** Update position with current market price */
   updatePrice(asset: string, price: number): void {
     for (const [, position] of this.positions) {
-      if (position.asset !== asset) continue;
+      if (position.asset !== asset || position.status !== 'open') continue;
 
       position.current_price = price;
       position.unrealized_pnl = position.side === 'long'
@@ -293,10 +398,10 @@ export class TradeEngine {
   }
 
   /** Emergency close all positions */
-  closeAll(reason: string): TradeRecord[] {
+  async closeAll(reason: string): Promise<TradeRecord[]> {
     const trades: TradeRecord[] = [];
     for (const [id, position] of this.positions) {
-      const result = this.closePosition(id, position.current_price, reason);
+      const result = await this.closePosition(id, position.current_price, reason);
       if (!('error' in result)) trades.push(result);
     }
     return trades;
@@ -323,7 +428,8 @@ export class TradeEngine {
     positions: number;
     unrealized_pnl: number;
     exposure_pct: number;
-    mode: TradingMode;
+    mode: string;
+    exchange: string;
   } {
     const positions = this.getPositions();
     const unrealized = positions.reduce((s, p) => s + p.unrealized_pnl, 0);
@@ -334,8 +440,14 @@ export class TradeEngine {
       positions: positions.length,
       unrealized_pnl: unrealized,
       exposure_pct: (exposure / this.portfolioValue) * 100,
-      mode: this.mode,
+      mode: this.getMode(),
+      exchange: this.connector.getName(),
     };
+  }
+
+  /** Get the exchange connector */
+  getConnector(): ExchangeConnector {
+    return this.connector;
   }
 
   /** Check risk limits before opening a position */
@@ -356,7 +468,6 @@ export class TradeEngine {
       return `Leverage ${params.leverage}x exceeds max ${this.risk.max_leverage}x`;
     }
 
-    // Check total exposure
     const currentExposure = this.getPositions().reduce(
       (s, p) => s + (p.size * p.current_price * p.leverage), 0
     );
@@ -365,13 +476,11 @@ export class TradeEngine {
       return `Total exposure ${newTotalPct.toFixed(1)}% would exceed max ${this.risk.max_portfolio_risk_pct}%`;
     }
 
-    // Check correlated positions
     const sameAssetPositions = this.getPositions().filter(p => p.asset === params.asset);
     if (sameAssetPositions.length >= this.risk.max_correlated_positions) {
       return `Already ${sameAssetPositions.length} positions in ${params.asset} (max: ${this.risk.max_correlated_positions})`;
     }
 
-    // Check daily loss limit
     const today = new Date().toISOString().split('T')[0];
     const todayTrades = this.getTradeHistory().filter(t => t.closed_at.startsWith(today));
     const todayPnl = todayTrades.reduce((s, t) => s + t.pnl, 0);
@@ -392,7 +501,7 @@ export class TradeEngine {
     const full: TradeJournalEntry = {
       v: 1,
       ts: new Date().toISOString(),
-      session: `trade-engine-${this.mode}`,
+      session: `trade-engine-${this.getMode()}`,
       type: entry.type ?? 'decision',
       status: entry.status ?? 'watching',
       title: entry.title ?? '',
@@ -406,18 +515,14 @@ export class TradeEngine {
   }
 
   private setupEventListeners(): void {
-    // Listen for trade requests from flows
     this.eventBus.subscribe({
       id: 'trade-engine:requests',
       pattern: 'trade:request',
       callback: (event) => {
         console.log(`[jft:trade-engine] Received trade request:`, event.data);
-        // In live mode, this would actually execute
-        // For now, just log — agent must explicitly call openPosition
       },
     });
 
-    // Listen for price updates
     this.eventBus.subscribe({
       id: 'trade-engine:prices',
       pattern: 'price:update',
@@ -427,7 +532,6 @@ export class TradeEngine {
       },
     });
 
-    // Emergency close
     this.eventBus.subscribe({
       id: 'trade-engine:emergency',
       pattern: 'trade:emergency-close',

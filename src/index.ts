@@ -28,7 +28,7 @@ program
   .requiredOption('-n, --name <name>', 'Project name')
   .option('-m, --mode <mode>', 'Trading mode: paper or live', 'paper')
   .option('-a, --assets <assets...>', 'Default assets to trade')
-  .option('-e, --exchange <exchange>', 'Default exchange', 'binance')
+  .option('-e, --exchange <exchange>', 'Exchange: paper or hyperliquid', 'paper')
   .option('-v, --portfolio-value <value>', 'Starting portfolio value', '100000')
   .action((opts) => {
     initProject(process.cwd(), {

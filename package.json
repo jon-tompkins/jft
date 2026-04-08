@@ -50,8 +50,7 @@
     "sql.js": "^1.13.0",
     "ws": "^8.19.0",
     "yaml": "^2.8.2",
-    "ccxt": "^4.0.0",
-    "technicalindicators": "^3.1.0"
+    "hyperliquid": "^1.7.7"
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",

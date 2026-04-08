@@ -47,8 +47,19 @@ export function initProject(cwd: string, options: InitOptions): void {
       trading: {
         mode: options.mode ?? 'paper',
         default_assets: options.assets ?? ['BTC/USDT', 'ETH/USDT'],
-        exchange: options.exchange ?? 'binance',
+        exchange: options.exchange ?? 'paper',
         portfolio_value: options.portfolioValue ?? 100000,
+        ...(options.exchange === 'hyperliquid' ? {
+          hyperliquid: {
+            network: 'testnet',
+            default_slippage_bps: 50,
+            subscribe_assets: (options.assets ?? ['BTC/USDT', 'ETH/USDT']).map(a => a.split('/')[0]),
+            sync_interval_seconds: 60,
+            enable_l2_book: false,
+            enable_candles: false,
+            hip3_assets: {},
+          },
+        } : {}),
       },
       risk: DEFAULT_RISK,
       pass_criteria: DEFAULT_PASS_CRITERIA,
@@ -269,12 +280,39 @@ All \`jft-context-hub-mcp\` tools are available. Key ones:
 `
   );
 
-  console.log(`\n  JFT project initialized: ${options.name}\n`);
+  // Exchange-specific files
+  if (options.exchange === 'hyperliquid') {
+    writeFileSync(
+      join(projectRoot, '.env.example'),
+      `# Hyperliquid credentials (required for live trading, optional for paper with real data)
+# Get your private key from your Hyperliquid wallet
+HYPERLIQUID_PRIVATE_KEY=
+
+# Optional: delegated API wallet address (safer than main key)
+# HYPERLIQUID_API_WALLET=
+
+# Network override (default comes from .jft/config.json)
+# HYPERLIQUID_NETWORK=testnet
+`
+    );
+  }
+
+  const exchangeLabel = options.exchange === 'hyperliquid' ? 'Hyperliquid' : 'Paper';
+  console.log(`\n  JFT project initialized: ${options.name}`);
+  console.log(`  Exchange: ${exchangeLabel} (${options.mode ?? 'paper'} mode)\n`);
   console.log(`  cd ${options.name}`);
   console.log(`  claude  # Start trading with AI\n`);
   console.log(`  Project structure:`);
   console.log(`    .jft/           — Journal, strategies, eval, events`);
   console.log(`    knowledge/      — THESIS, MARKET_VIEW, RISK_PARAMS`);
   console.log(`    CLAUDE.md       — Agent instructions`);
-  console.log(`    .mcp.json       — Context Hub MCP config\n`);
+  console.log(`    .mcp.json       — Context Hub MCP config`);
+  if (options.exchange === 'hyperliquid') {
+    console.log(`    .env.example    — Hyperliquid credentials template`);
+    console.log(`\n  To connect to Hyperliquid:`);
+    console.log(`    cp .env.example .env`);
+    console.log(`    # Add your private key to .env`);
+    console.log(`    # Default: testnet (safe to experiment)`);
+  }
+  console.log();
 }

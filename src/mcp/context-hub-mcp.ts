@@ -3,21 +3,12 @@
  * Adapted from JFL's context-hub-mcp: provides unified access to
  * trade memory, journal, strategies, positions, and market context.
  *
- * Tools available to agents:
- * - context_get: Unified context for a trading task
- * - context_search: Semantic search across all sources
- * - memory_search: Search trade memories
- * - memory_add: Add manual memory entry
- * - strategy_list: List strategies by status
- * - strategy_get: Get strategy details
- * - positions_get: Current open positions
- * - portfolio_summary: Portfolio health check
- * - trade_history: Recent closed trades
- * - events_publish: Emit event to bus
- * - events_recent: Recent events
- * - eval_trajectory: Performance over time
+ * Exchange-agnostic: uses a factory to create the right connector
+ * (paper or hyperliquid) based on project config.
  */
 
+import { readFileSync, existsSync } from 'fs';
+import { join } from 'path';
 import { MemoryDB } from '../lib/memory-db.js';
 import { MemorySearch } from '../lib/memory-search.js';
 import { MemoryIndexer } from '../lib/memory-indexer.js';
@@ -26,6 +17,9 @@ import { EvalStore } from '../lib/eval-store.js';
 import { StrategyManager } from '../lib/strategy-manager.js';
 import { TradeEngine } from '../lib/trade-engine.js';
 import { SignalEngine } from '../lib/signal-engine.js';
+import { ExchangeConnector, DataFeed } from '../lib/exchange/types.js';
+import { PaperConnector } from '../lib/exchange/paper-connector.js';
+import { PaperDataFeed } from '../lib/exchange/paper-data-feed.js';
 
 export interface ToolDefinition {
   name: string;
@@ -66,7 +60,7 @@ export const TOOL_SCHEMAS: ToolDefinition[] = [
       type: 'object',
       properties: {
         query: { type: 'string', description: 'Search query' },
-        type: { type: 'string', enum: ['trade', 'signal', 'strategy', 'lesson', 'market', 'decision'], description: 'Memory type filter' },
+        type: { type: 'string', enum: ['trade', 'signal', 'strategy', 'lesson', 'market', 'decision'] },
         asset: { type: 'string', description: 'Asset filter' },
         limit: { type: 'number', description: 'Max results (default: 20)' },
         since: { type: 'string', description: 'ISO date — only memories after this date' },
@@ -80,11 +74,11 @@ export const TOOL_SCHEMAS: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: 'Memory title' },
-        content: { type: 'string', description: 'Memory content' },
+        title: { type: 'string' },
+        content: { type: 'string' },
         type: { type: 'string', enum: ['trade', 'signal', 'strategy', 'lesson', 'market', 'decision'] },
-        asset: { type: 'string', description: 'Related asset' },
-        tags: { type: 'array', items: { type: 'string' }, description: 'Tags for categorization' },
+        asset: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
       },
       required: ['title', 'content', 'type'],
     },
@@ -104,9 +98,7 @@ export const TOOL_SCHEMAS: ToolDefinition[] = [
     description: 'Get full details of a specific strategy including backtest results and lineage.',
     inputSchema: {
       type: 'object',
-      properties: {
-        strategy_id: { type: 'string', description: 'Strategy ID' },
-      },
+      properties: { strategy_id: { type: 'string' } },
       required: ['strategy_id'],
     },
   },
@@ -117,16 +109,16 @@ export const TOOL_SCHEMAS: ToolDefinition[] = [
   },
   {
     name: 'portfolio_summary',
-    description: 'Get portfolio summary: value, exposure, unrealized P&L, trading mode.',
+    description: 'Get portfolio summary: value, exposure, unrealized P&L, trading mode, exchange.',
     inputSchema: { type: 'object', properties: {} },
   },
   {
     name: 'trade_history',
-    description: 'Get recent closed trades with P&L details.',
+    description: 'Get recent closed trades with P&L, fees, and slippage details.',
     inputSchema: {
       type: 'object',
       properties: {
-        limit: { type: 'number', description: 'Max trades to return (default: 20)' },
+        limit: { type: 'number', description: 'Max trades (default: 20)' },
         asset: { type: 'string', description: 'Filter by asset' },
       },
     },
@@ -137,9 +129,9 @@ export const TOOL_SCHEMAS: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        agent: { type: 'string', description: 'Agent ID' },
-        strategy: { type: 'string', description: 'Strategy name' },
-        metric: { type: 'string', description: 'Specific metric to track (e.g. "sharpe_ratio", "win_rate")' },
+        agent: { type: 'string' },
+        strategy: { type: 'string' },
+        metric: { type: 'string' },
       },
     },
   },
@@ -149,8 +141,8 @@ export const TOOL_SCHEMAS: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        by: { type: 'string', enum: ['agent', 'strategy'], description: 'Group by agent or strategy' },
-        limit: { type: 'number', description: 'Max entries (default: 10)' },
+        by: { type: 'string', enum: ['agent', 'strategy'] },
+        limit: { type: 'number' },
       },
     },
   },
@@ -160,9 +152,9 @@ export const TOOL_SCHEMAS: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        type: { type: 'string', description: 'Event type (e.g. "signal:momentum", "risk:alert")' },
-        source: { type: 'string', description: 'Event source' },
-        data: { type: 'object', description: 'Event payload' },
+        type: { type: 'string', description: 'Event type (e.g. "signal:momentum")' },
+        source: { type: 'string' },
+        data: { type: 'object' },
       },
       required: ['type', 'source'],
     },
@@ -173,15 +165,97 @@ export const TOOL_SCHEMAS: ToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
-        pattern: { type: 'string', description: 'Event type pattern (e.g. "trade:*", "signal:*")' },
-        since: { type: 'string', description: 'ISO date' },
-        limit: { type: 'number', description: 'Max events (default: 50)' },
+        pattern: { type: 'string' },
+        since: { type: 'string' },
+        limit: { type: 'number' },
+      },
+    },
+  },
+  // ── Exchange-specific tools ───────────────────────────────────
+  {
+    name: 'exchange_status',
+    description: 'Get exchange connection status: name, live/paper, connected, subscribed assets, last prices.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'exchange_account',
+    description: 'Get exchange account state: equity, available balance, margin, positions, open orders.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'exchange_subscribe',
+    description: 'Subscribe to real-time price updates for an asset.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        asset: { type: 'string', description: 'Asset to subscribe (e.g. "SOL", "TSLA")' },
+      },
+      required: ['asset'],
+    },
+  },
+  {
+    name: 'exchange_order_history',
+    description: 'Get recent order history from the exchange connector.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Max orders (default: 20)' },
       },
     },
   },
 ];
 
-/** Context Hub handles tool calls from MCP clients */
+// ── Exchange Factory ──────────────────────────────────────────
+
+interface ProjectConfig {
+  trading?: {
+    mode?: string;
+    exchange?: string;
+    portfolio_value?: number;
+    hyperliquid?: Record<string, unknown>;
+  };
+  risk?: Record<string, unknown>;
+}
+
+function readProjectConfig(projectRoot: string): ProjectConfig {
+  const configPath = join(projectRoot, '.jft', 'config.json');
+  if (!existsSync(configPath)) return {};
+  try {
+    return JSON.parse(readFileSync(configPath, 'utf-8'));
+  } catch {
+    return {};
+  }
+}
+
+async function createExchangeConnector(
+  projectRoot: string,
+  eventBus: MapEventBus,
+): Promise<ExchangeConnector> {
+  const config = readProjectConfig(projectRoot);
+  const exchange = config.trading?.exchange ?? 'paper';
+
+  if (exchange === 'hyperliquid') {
+    const { HyperliquidConnector } = await import('../lib/hyperliquid/connector.js');
+    const { DEFAULT_HYPERLIQUID_CONFIG } = await import('../lib/hyperliquid/types.js');
+
+    const hlConfig = {
+      ...DEFAULT_HYPERLIQUID_CONFIG,
+      ...(config.trading?.hyperliquid ?? {}),
+      // Allow env var override for network
+      network: (process.env.HYPERLIQUID_NETWORK as 'mainnet' | 'testnet')
+        ?? (config.trading?.hyperliquid as any)?.network
+        ?? 'testnet',
+    };
+
+    return new HyperliquidConnector(eventBus, hlConfig);
+  }
+
+  // Default: paper mode
+  return new PaperConnector(new PaperDataFeed());
+}
+
+// ── Context Hub ─────────────────────────────────────────────────
+
 export class ContextHub {
   private memoryDb: MemoryDB;
   private memorySearch: MemorySearch;
@@ -189,8 +263,9 @@ export class ContextHub {
   private eventBus: MapEventBus;
   private evalStore: EvalStore;
   private strategyManager: StrategyManager;
-  private tradeEngine: TradeEngine;
+  private tradeEngine!: TradeEngine;
   private signalEngine: SignalEngine;
+  private connector!: ExchangeConnector;
 
   constructor(private projectRoot: string) {
     this.eventBus = new MapEventBus(projectRoot);
@@ -199,19 +274,40 @@ export class ContextHub {
     this.memoryIndexer = new MemoryIndexer(this.memoryDb, projectRoot);
     this.evalStore = new EvalStore(projectRoot);
     this.strategyManager = new StrategyManager(projectRoot, this.eventBus, this.evalStore);
-    this.tradeEngine = new TradeEngine(projectRoot, this.eventBus);
     this.signalEngine = new SignalEngine(this.eventBus, projectRoot);
   }
 
   async init(): Promise<void> {
+    // Create exchange connector based on config
+    this.connector = await createExchangeConnector(this.projectRoot, this.eventBus);
+
+    // Read project config for trade engine options
+    const config = readProjectConfig(this.projectRoot);
+
+    // Create trade engine with the connector
+    this.tradeEngine = new TradeEngine(
+      this.projectRoot,
+      this.eventBus,
+      this.connector,
+      {
+        risk: config.risk as any,
+        portfolioValue: config.trading?.portfolio_value,
+      },
+    );
+
+    // Initialize subsystems
     await this.memoryDb.init();
     this.memoryIndexer.startPeriodicIndexing();
     this.signalEngine.loadFlows();
+
+    // Start exchange connector (connects data feed, etc.)
+    await this.connector.start();
   }
 
   async shutdown(): Promise<void> {
     this.memoryIndexer.stopPeriodicIndexing();
     this.memoryDb.close();
+    await this.connector.stop();
   }
 
   /** Handle a tool call — returns JSON-serializable result */
@@ -345,20 +441,52 @@ export class ContextHub {
           (args.limit as number) ?? 50
         );
 
+      // ── Exchange tools ──────────────────────────────────────
+      case 'exchange_status': {
+        const dataFeed = this.connector.getDataFeed();
+        const subscribedAssets = dataFeed.getSubscribedAssets();
+        const lastPrices: Record<string, number | null> = {};
+        for (const asset of subscribedAssets) {
+          lastPrices[asset] = dataFeed.getLastPrice(asset);
+        }
+
+        return {
+          exchange: this.connector.getName(),
+          live: this.connector.isLive(),
+          connected: dataFeed.isConnected(),
+          subscribedAssets,
+          lastPrices,
+        };
+      }
+
+      case 'exchange_account':
+        return this.connector.getAccountState();
+
+      case 'exchange_subscribe': {
+        const asset = args.asset as string;
+        this.connector.getDataFeed().subscribeAsset(asset);
+        return { subscribed: asset, exchange: this.connector.getName() };
+      }
+
+      case 'exchange_order_history': {
+        // Check if connector has getOrderHistory (paper and hyperliquid both do)
+        const conn = this.connector as any;
+        if (typeof conn.getOrderHistory === 'function') {
+          return conn.getOrderHistory((args.limit as number) ?? 20);
+        }
+        return [];
+      }
+
       default:
         return { error: `Unknown tool: ${toolName}` };
     }
   }
 
-  /** Get all tool schemas for MCP registration */
-  getToolSchemas(): ToolDefinition[] {
-    return TOOL_SCHEMAS;
-  }
-
-  // Expose sub-systems for direct use
+  getToolSchemas(): ToolDefinition[] { return TOOL_SCHEMAS; }
   getEventBus(): MapEventBus { return this.eventBus; }
   getStrategyManager(): StrategyManager { return this.strategyManager; }
   getTradeEngine(): TradeEngine { return this.tradeEngine; }
   getEvalStore(): EvalStore { return this.evalStore; }
   getMemoryDb(): MemoryDB { return this.memoryDb; }
+  getConnector(): ExchangeConnector { return this.connector; }
 }
