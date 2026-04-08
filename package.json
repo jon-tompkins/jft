@@ -1,0 +1,65 @@
+{
+  "name": "jft",
+  "version": "0.1.0",
+  "description": "Just Fucking Trade - CLI for AI-powered trading agents with persistent context",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "jft": "dist/index.js",
+    "jft-context-hub-mcp": "dist/mcp/context-hub-mcp.js"
+  },
+  "files": [
+    "dist",
+    "template",
+    "scripts",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx --watch src/index.ts",
+    "start": "node dist/index.js",
+    "test": "jest",
+    "test:watch": "jest --watch",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "ai",
+    "trading",
+    "agent",
+    "claude",
+    "strategy",
+    "backtest",
+    "crypto",
+    "defi",
+    "quantitative"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.73.0",
+    "@clack/prompts": "^0.11.0",
+    "axios": "^1.13.4",
+    "chalk": "^5.3.0",
+    "commander": "^12.0.0",
+    "conf": "^12.0.0",
+    "openai": "^4.104.0",
+    "ora": "^8.0.1",
+    "sql.js": "^1.13.0",
+    "ws": "^8.19.0",
+    "yaml": "^2.8.2",
+    "ccxt": "^4.0.0",
+    "technicalindicators": "^3.1.0"
+  },
+  "devDependencies": {
+    "@types/jest": "^30.0.0",
+    "@types/node": "^20.11.0",
+    "@types/ws": "^8.18.1",
+    "jest": "^30.3.0",
+    "ts-jest": "^29.4.6",
+    "tsx": "^4.7.0",
+    "typescript": "^5.3.3"
+  }
+}

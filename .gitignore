@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.log
+.env
+.jft/memory.db
+.jft/context-hub.port
+.jft/context-hub.token
