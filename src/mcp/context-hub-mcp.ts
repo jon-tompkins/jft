@@ -20,6 +20,8 @@ import { SignalEngine } from '../lib/signal-engine.js';
 import { ExchangeConnector, DataFeed } from '../lib/exchange/types.js';
 import { PaperConnector } from '../lib/exchange/paper-connector.js';
 import { PaperDataFeed } from '../lib/exchange/paper-data-feed.js';
+import { WakeManager } from '../lib/wake-manager.js';
+import { WakeConditionInput } from '../types/wake.js';
 
 export interface ToolDefinition {
   name: string;
@@ -203,6 +205,58 @@ export const TOOL_SCHEMAS: ToolDefinition[] = [
       },
     },
   },
+  // ── Wake condition tools ───────────────────────────────────
+  {
+    name: 'wake_set',
+    description: 'Set a wake condition — the daemon will wake you when this condition fires. Examples: price alerts, % moves, time-based check-ins, volume spikes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        type: { type: 'string', enum: ['price_above', 'price_below', 'price_change_pct', 'volume_spike', 'time', 'time_before_close', 'composite'], description: 'Condition type' },
+        description: { type: 'string', description: 'Human-readable description (e.g. "BTC drops below $60k")' },
+        wake_prompt: { type: 'string', description: 'Instructions for the agent when it wakes up' },
+        priority: { type: 'string', enum: ['low', 'normal', 'high', 'critical'], description: 'Priority level (default: normal)' },
+        params: {
+          type: 'object',
+          description: 'Condition parameters',
+          properties: {
+            asset: { type: 'string', description: 'Asset symbol (e.g. "BTC", "ETH")' },
+            threshold: { type: 'number', description: 'Price threshold for price_above/price_below' },
+            change_pct: { type: 'number', description: 'Percentage change threshold' },
+            window_hours: { type: 'number', description: 'Time window for % change (hours)' },
+            volume_multiple: { type: 'number', description: 'Volume multiple threshold (e.g. 3 = 3x average)' },
+            cron: { type: 'string', description: '5-field cron expression for time-based (e.g. "0 9 * * 1-5")' },
+            minutes_before_close: { type: 'number', description: 'Minutes before US market close' },
+          },
+        },
+        one_shot: { type: 'boolean', description: 'Fire once then auto-disable (default: false)' },
+        cooldown_minutes: { type: 'number', description: 'Min minutes between fires (default: 30)' },
+        expires_at: { type: 'string', description: 'ISO date — auto-expire after this time' },
+      },
+      required: ['type', 'description', 'wake_prompt'],
+    },
+  },
+  {
+    name: 'wake_list',
+    description: 'List all wake conditions with their current state (enabled, fire count, last fired).',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'wake_remove',
+    description: 'Remove a wake condition by ID.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Wake condition ID to remove' },
+      },
+      required: ['id'],
+    },
+  },
+  {
+    name: 'wake_status',
+    description: 'Get daemon status: running/stopped, active conditions count, last spawn time.',
+    inputSchema: { type: 'object', properties: {} },
+  },
 ];
 
 // ── Exchange Factory ──────────────────────────────────────────
@@ -266,6 +320,7 @@ export class ContextHub {
   private tradeEngine!: TradeEngine;
   private signalEngine: SignalEngine;
   private connector!: ExchangeConnector;
+  private wakeManager: WakeManager;
 
   constructor(private projectRoot: string) {
     this.eventBus = new MapEventBus(projectRoot);
@@ -275,6 +330,7 @@ export class ContextHub {
     this.evalStore = new EvalStore(projectRoot);
     this.strategyManager = new StrategyManager(projectRoot, this.eventBus, this.evalStore);
     this.signalEngine = new SignalEngine(this.eventBus, projectRoot);
+    this.wakeManager = new WakeManager(projectRoot, this.eventBus);
   }
 
   async init(): Promise<void> {
@@ -477,6 +533,78 @@ export class ContextHub {
         return [];
       }
 
+      // ── Wake condition tools ────────────────────────────────
+      case 'wake_set': {
+        const input: WakeConditionInput = {
+          type: args.type as any,
+          enabled: true,
+          created_by: 'agent',
+          description: args.description as string,
+          priority: (args.priority as any) ?? 'normal',
+          wake_prompt: args.wake_prompt as string,
+          params: (args.params as any) ?? {},
+          one_shot: (args.one_shot as boolean) ?? false,
+          cooldown_minutes: (args.cooldown_minutes as number) ?? 30,
+          expires_at: args.expires_at as string | undefined,
+        };
+        const condition = this.wakeManager.addCondition(input);
+        return {
+          id: condition.id,
+          status: 'set',
+          description: condition.description,
+          type: condition.type,
+          note: 'Condition saved. The daemon will evaluate it against live data.',
+        };
+      }
+
+      case 'wake_list':
+        return this.wakeManager.listConditions().map(c => ({
+          id: c.id,
+          type: c.type,
+          enabled: c.enabled,
+          description: c.description,
+          priority: c.priority,
+          params: c.params,
+          one_shot: c.one_shot,
+          cooldown_minutes: c.cooldown_minutes,
+          fire_count: c.fire_count,
+          last_fired_at: c.last_fired_at,
+          expires_at: c.expires_at,
+        }));
+
+      case 'wake_remove': {
+        const removed = this.wakeManager.removeCondition(args.id as string);
+        return { removed, id: args.id };
+      }
+
+      case 'wake_status': {
+        const conditions = this.wakeManager.listConditions();
+        const active = conditions.filter(c => c.enabled);
+        const pidPath = join(this.projectRoot, '.jft', 'daemon.pid');
+        let daemonRunning = false;
+        if (existsSync(pidPath)) {
+          try {
+            const pid = parseInt(readFileSync(pidPath, 'utf-8').trim());
+            process.kill(pid, 0);
+            daemonRunning = true;
+          } catch {}
+        }
+
+        return {
+          daemon_running: daemonRunning,
+          total_conditions: conditions.length,
+          active_conditions: active.length,
+          conditions_by_type: active.reduce((acc, c) => {
+            acc[c.type] = (acc[c.type] ?? 0) + 1;
+            return acc;
+          }, {} as Record<string, number>),
+          conditions_by_priority: active.reduce((acc, c) => {
+            acc[c.priority] = (acc[c.priority] ?? 0) + 1;
+            return acc;
+          }, {} as Record<string, number>),
+        };
+      }
+
       default:
         return { error: `Unknown tool: ${toolName}` };
     }
@@ -489,4 +617,5 @@ export class ContextHub {
   getEvalStore(): EvalStore { return this.evalStore; }
   getMemoryDb(): MemoryDB { return this.memoryDb; }
   getConnector(): ExchangeConnector { return this.connector; }
+  getWakeManager(): WakeManager { return this.wakeManager; }
 }

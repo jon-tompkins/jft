@@ -200,6 +200,36 @@ program
       })
   );
 
+// ── Daemon ──────────────────────────────────────────────────────
+
+const daemonCmd = program
+  .command('daemon')
+  .description('Run the wake condition monitor daemon');
+
+daemonCmd
+  .command('start', { isDefault: true })
+  .description('Start the daemon (foreground)')
+  .action(async () => {
+    const { runDaemon } = await import('./commands/daemon.js');
+    await runDaemon(process.cwd());
+  });
+
+daemonCmd
+  .command('status')
+  .description('Check daemon status and wake conditions')
+  .action(async () => {
+    const { daemonStatus } = await import('./commands/daemon.js');
+    daemonStatus(process.cwd());
+  });
+
+daemonCmd
+  .command('stop')
+  .description('Stop the daemon')
+  .action(async () => {
+    const { daemonStop } = await import('./commands/daemon.js');
+    daemonStop(process.cwd());
+  });
+
 // ── Doctor ──────────────────────────────────────────────────────
 
 program

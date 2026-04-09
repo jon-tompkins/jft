@@ -70,6 +70,27 @@ export function initProject(cwd: string, options: InitOptions): void {
     }, null, 2)
   );
 
+  // Default wake conditions
+  writeFileSync(
+    join(projectRoot, '.jft', 'wake-conditions.json'),
+    JSON.stringify([
+      {
+        id: 'daily-checkin',
+        type: 'time',
+        enabled: true,
+        created_at: new Date().toISOString(),
+        created_by: 'system',
+        description: 'Daily market assessment (weekdays 9am)',
+        priority: 'normal',
+        wake_prompt: 'Daily check-in. Assess market conditions, review open positions, scan for new setups, record observations, and adjust wake conditions as needed.',
+        params: { cron: '0 9 * * 1-5' },
+        one_shot: false,
+        cooldown_minutes: 60,
+        fire_count: 0,
+      },
+    ], null, 2)
+  );
+
   // Default signal flows
   writeFileSync(
     join(projectRoot, '.jft', 'flows.yaml'),
